@@ -1,7 +1,8 @@
 VERSION := $(shell cat VERSION)
 GIT_COMMIT := $(shell git rev-parse HEAD)
 BRANCH := $(shell git rev-parse --abbrev-ref HEAD)
-PROJECT := external-dns-porkbun-webhook 
+BUILD_DATE := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+PROJECT := external-dns-porkbun-webhook
 PKG := github.com/prometheus/common
 
 .PHONY: build

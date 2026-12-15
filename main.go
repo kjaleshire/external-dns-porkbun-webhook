@@ -3,13 +3,13 @@ package main
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/alecthomas/kingpin/v2"
-	"github.com/go-kit/log"
-	"github.com/go-kit/log/level"
 	porkbun "github.com/kjaleshire/external-dns-porkbun-webhook/provider"
 	"github.com/oklog/run"
 	"github.com/prometheus/client_golang/prometheus"
@@ -37,22 +37,28 @@ func main() {
 	kingpin.Version(version.Info())
 	kingpin.Parse()
 
-	var logger log.Logger
-	switch *logFormat {
-	case "json":
-		logger = log.NewJSONLogger(log.NewSyncWriter(os.Stderr))
-	case "logfmt":
-		logger = log.NewLogfmtLogger(log.NewSyncWriter(os.Stderr))
-	default:
-		fmt.Printf("Error: Unknown log format: %s\n", *logFormat)
-		os.Exit(1)
-	}
-	logger = level.NewFilter(logger, level.Allow(level.ParseDefault(*logLevel, level.InfoValue())))
-	logger = log.With(logger, "ts", log.DefaultTimestampUTC, "caller", log.DefaultCaller)
-	_ = level.Info(logger).Log("msg", "starting external-dns Porkbun webhook plugin", "version", version.Version, "revision", version.Revision)
-	_ = level.Debug(logger).Log("api-key", *apiKey, "api-secret", *apiSecret)
+	logger := newLogger(*logFormat, *logLevel)
+	logger.Info("starting external-dns Porkbun webhook plugin", "version", version.Version, "revision", version.Revision)
 
-	prometheus.DefaultRegisterer.MustRegister(version.NewCollector("external_dns_porkbun"))
+	// version.NewCollector was removed from prometheus/common; register an
+	// equivalent build info collector directly to keep the metric unchanged.
+	prometheus.DefaultRegisterer.MustRegister(prometheus.NewGaugeFunc(
+		prometheus.GaugeOpts{
+			Namespace: "external_dns_porkbun",
+			Name:      "build_info",
+			Help:      "A metric with a constant '1' value labeled by version, revision, branch, goversion from which external_dns_porkbun was built, and the goos and goarch for the build.",
+			ConstLabels: prometheus.Labels{
+				"version":   version.Version,
+				"revision":  version.GetRevision(),
+				"branch":    version.Branch,
+				"goversion": version.GoVersion,
+				"goos":      version.GoOS,
+				"goarch":    version.GoArch,
+				"tags":      version.GetTags(),
+			},
+		},
+		func() float64 { return 1 },
+	))
 
 	metricsMux := buildMetricsServer(prometheus.DefaultGatherer, logger)
 	metricsServer := http.Server{
@@ -67,7 +73,7 @@ func main() {
 
 	webhookMux, err := buildWebhookServer(logger)
 	if err != nil {
-		_ = level.Error(logger).Log("msg", "Failed to create provider", "error", err)
+		logger.Error("Failed to create provider", "error", err)
 		os.Exit(1)
 	}
 	webhookServer := http.Server{
@@ -85,7 +91,7 @@ func main() {
 	// Run Metrics server
 	{
 		g.Add(func() error {
-			_ = level.Info(logger).Log("msg", "Started external-dns-porkbun-webhook metrics server", "address", metricsListenAddr)
+			logger.Info("Started external-dns-porkbun-webhook metrics server", "address", *metricsListenAddr)
 			return web.ListenAndServe(&metricsServer, &metricsFlags, logger)
 		}, func(error) {
 			ctxShutDown, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -96,7 +102,7 @@ func main() {
 	// Run webhook API server
 	{
 		g.Add(func() error {
-			_ = level.Info(logger).Log("msg", "Started external-dns-porkbun-webhook webhook server", "address", listenAddr)
+			logger.Info("Started external-dns-porkbun-webhook webhook server", "address", *listenAddr)
 			return web.ListenAndServe(&webhookServer, &webhookFlags, logger)
 		}, func(error) {
 			ctxShutDown, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -106,13 +112,51 @@ func main() {
 	}
 
 	if err := g.Run(); err != nil {
-		_ = level.Error(logger).Log("msg", "run server group error", "error", err)
+		logger.Error("run server group error", "error", err)
 		os.Exit(1)
 	}
 
 }
 
-func buildMetricsServer(registry prometheus.Gatherer, logger log.Logger) *http.ServeMux {
+// newLogger creates a slog.Logger writing to stderr in the given format
+// (logfmt or json) and filters messages below the given level.
+func newLogger(format string, level string) *slog.Logger {
+	handlerOpts := &slog.HandlerOptions{
+		Level:     parseLogLevel(level),
+		AddSource: true,
+	}
+
+	var handler slog.Handler
+	switch format {
+	case "json":
+		handler = slog.NewJSONHandler(os.Stderr, handlerOpts)
+	case "logfmt":
+		handler = slog.NewTextHandler(os.Stderr, handlerOpts)
+	default:
+		fmt.Printf("Error: Unknown log format: %s\n", format)
+		os.Exit(1)
+	}
+
+	return slog.New(handler)
+}
+
+// parseLogLevel maps the supported log level names to slog levels.
+// panic and fatal are mapped to error since slog has no dedicated levels
+// for them; the process exits on fatal errors regardless.
+func parseLogLevel(level string) slog.Level {
+	switch strings.ToLower(level) {
+	case "debug":
+		return slog.LevelDebug
+	case "warning":
+		return slog.LevelWarn
+	case "error", "panic", "fatal":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
+}
+
+func buildMetricsServer(registry prometheus.Gatherer, logger *slog.Logger) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	var healthzPath = "/healthz"
@@ -146,14 +190,14 @@ func buildMetricsServer(registry prometheus.Gatherer, logger log.Logger) *http.S
 	// }
 	// landingPage, err := web.NewLandingPage(landingConfig)
 	// if err != nil {
-	// 	_ = level.Error(logger).Log("msg", "failed to create landing page", "error", err)
+	// 	logger.Error("failed to create landing page", "error", err)
 	// }
 	// mux.Handle(rootPath, landingPage)
 
 	return mux
 }
 
-func buildWebhookServer(logger log.Logger) (*http.ServeMux, error) {
+func buildWebhookServer(logger *slog.Logger) (*http.ServeMux, error) {
 	mux := http.NewServeMux()
 
 	var rootPath = "/"

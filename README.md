@@ -13,7 +13,7 @@ External-DNS Webhook Provider to manage Porkbun DNS Records
 
 This tutorial describes how to setup external-dns for usage within a Kubernetes cluster using Porkbun as the domain provider.
 
-Make sure to use external-dns version 0.14.0 or later for this tutorial.
+Make sure to use external-dns version 0.24.0 or later for this tutorial.
 
 ### Creating Porkbun Credentials
 
@@ -21,13 +21,13 @@ A secret containing the a Porkbun API token and an API Password is needed for th
 
 To create the API token secret you can run `kubectl create secret generic porkbun-api-key --from-literal=PORKBUN_API_KEY=<replace-with-your-access-token>`.
 
-To create the API password secret you can run `kubectl create secret generic portkbun-api-secret --from-literal=PORKBUN_API_SECRET=<replace-with-your-access-token>`.
+To create the API password secret you can run `kubectl create secret generic porkbun-secret-key --from-literal=PORKBUN_SECRET_KEY=<replace-with-your-access-token>`.
 
 ### Deploy external-dns
 
 Connect your `kubectl` client to the cluster you want to test external-dns with.
 
-Besides the API key and password, it is mandatory to provide a customer id as well as a list of DNS zones you want external-dns to manage. The hosted DNS zones will be provides via the `--domain-filter`.
+Besides the API key and password, it is mandatory to provide a list of DNS zones you want external-dns to manage. The hosted DNS zones will be provides via the `--domain-filter`.
 
 Then apply one of the following manifests file to deploy external-dns.
 
@@ -47,15 +47,18 @@ kind: ClusterRole
 metadata:
   name: external-dns
 rules:
-- apiGroups: [""]
-  resources: ["services","endpoints","pods"]
-  verbs: ["get","watch","list"]
-- apiGroups: ["extensions","networking.k8s.io"]
-  resources: ["ingresses"]
-  verbs: ["get","watch","list"]
-- apiGroups: [""]
-  resources: ["nodes"]
-  verbs: ["list", "watch"]
+  - apiGroups: [""]
+    resources: ["services", "endpoints", "pods"]
+    verbs: ["get", "watch", "list"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "watch", "list"]
+  - apiGroups: ["extensions", "networking.k8s.io"]
+    resources: ["ingresses"]
+    verbs: ["get", "watch", "list"]
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -66,9 +69,9 @@ roleRef:
   kind: ClusterRole
   name: external-dns
 subjects:
-- kind: ServiceAccount
-  name: external-dns
-  namespace: default
+  - kind: ServiceAccount
+    name: external-dns
+    namespace: default
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -87,32 +90,32 @@ spec:
     spec:
       serviceAccountName: external-dns
       containers:
-      - name: external-dns
-        image: registry.k8s.io/external-dns/external-dns:v0.14.0
-        args:
-        - --log-level=debug
-        - --source=ingress
-        - --source=service
-        - --provider=webhook
-      - name: external-dns-webhook-provider
-        image: ghcr.io/mrueg/external-dns-porkbun-webhook:latest
-        imagePullPolicy: Always
-        args:
-        - --log-level=debug
-        - --domain-filter=YOUR_DOMAIN
-        - --porkbun-customer-id=YOUR_ID
-        env:
-        - name: PORKBUN_API_KEY
-          valueFrom:
-            secretKeyRef:
-              key: PORKBUN_API_KEY
-              name: porkbun-api-key
-        - name: PORKBUN_SECRET_KEY
-          valueFrom:
-            secretKeyRef:
-              key: PORKBUN_SECRET_KEY
-              name: porkbun-secret-key
-
+        - name: external-dns
+          image: registry.k8s.io/external-dns/external-dns:v0.24.0
+          args:
+            - --log-level=debug
+            - --source=ingress
+            - --source=service
+            - --provider=webhook
+          resources: {}
+        - name: external-dns-webhook-provider
+          image: ghcr.io/kjaleshire/external-dns-porkbun-webhook:latest
+          imagePullPolicy: Always
+          args:
+            - --log-level=debug
+            - --domain-filter=YOUR_DOMAIN
+          env:
+            - name: PORKBUN_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: PORKBUN_API_KEY
+                  name: porkbun-api-key
+            - name: PORKBUN_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: PORKBUN_SECRET_KEY
+                  name: porkbun-secret-key
+          resources: {}
 ```
 
 ### Deploying an Nginx Service
@@ -139,10 +142,11 @@ spec:
         app: nginx
     spec:
       containers:
-      - image: nginx
-        name: nginx
-        ports:
-        - containerPort: 80
+        - image: nginx
+          name: nginx
+          ports:
+            - containerPort: 80
+          resources: {}
 ---
 apiVersion: v1
 kind: Service
