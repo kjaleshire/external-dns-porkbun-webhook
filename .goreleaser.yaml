@@ -1,0 +1,63 @@
+version: 2
+
+before:
+  hooks:
+    - go mod tidy && git diff --exit-code -- go.mod go.sum
+
+builds:
+  - id: external-dns-porkbun-webhook
+    main: .
+    binary: external-dns-porkbun-webhook
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X github.com/prometheus/common/version.Version={{.Version}} -X github.com/prometheus/common/version.Revision={{.FullCommit}} -X github.com/prometheus/common/version.Branch={{.Branch}} -X github.com/prometheus/common/version.BuildUser=goreleaser -X github.com/prometheus/common/version.BuildDate={{.Date}}
+
+kos:
+  - id: external-dns-porkbun-webhook
+    build: external-dns-porkbun-webhook
+    main: .
+    repositories:
+      - ghcr.io/kjaleshire/external-dns-porkbun-webhook
+    tags:
+      - "{{ .Version }}"
+      - "{{ .Tag }}"
+      - latest
+    bare: true
+    preserve_import_paths: false
+    base_import_paths: false
+    platforms:
+      - linux/amd64
+      - linux/arm64
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: "checksums.txt"
+
+snapshot:
+  version_template: "{{ .Tag }}-next"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+
+release:
+  mode: replace

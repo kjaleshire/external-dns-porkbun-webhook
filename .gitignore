@@ -23,3 +23,6 @@ go.work
 external-dns-porkbun-webhook
 
 vendor
+
+# GoReleaser output
+dist/

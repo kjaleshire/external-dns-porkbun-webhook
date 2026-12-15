@@ -193,3 +193,19 @@ Now that we have verified that external-dns will automatically manage Porkbun DN
 $ kubectl delete -f example/nginx.yaml
 $ kubectl delete -f example/external-dns.yaml
 ```
+
+## Releasing
+
+Releases are automated with [GoReleaser](https://goreleaser.com) (see `.goreleaser.yaml`) via the `release` GitHub Actions workflow, which is triggered by pushing a version tag:
+
+```
+$ git tag v0.5.0
+$ git push origin v0.5.0
+```
+
+The workflow runs lint and tests first, then GoReleaser:
+
+- builds the binaries for linux, darwin, and windows (amd64 and arm64) and attaches them, together with a `checksums.txt`, to a GitHub release, and
+- builds and pushes the multi-arch container image (`linux/amd64`, `linux/arm64`) to `ghcr.io/kjaleshire/external-dns-porkbun-webhook`, tagged with the release version and `latest`.
+
+Note: GitHub Actions is disabled by default on forks. If the workflows have never run in this repository, enable them under *Settings → Actions → General*.
