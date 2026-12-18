@@ -17,7 +17,12 @@ package porkbun
 import (
 	"context"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
+	"strconv"
+	"strings"
 	"testing"
 
 	pb "github.com/nrdcg/porkbun"
@@ -31,8 +36,10 @@ func TestPorkbunProvider(t *testing.T) {
 	t.Run("EndpointZoneName", testEndpointZoneName)
 	t.Run("GetIDforRecord", testGetIDforRecord)
 	t.Run("ConvertToPorkbunRecord", testConvertToPorkbunRecord)
+	t.Run("ResolveRecordIDs", testResolveRecordIDs)
 	t.Run("NewPorkbunProvider", testNewPorkbunProvider)
 	t.Run("ApplyChanges", testApplyChanges)
+	t.Run("ApplyChangesRetrieveRecordsError", testApplyChangesRetrieveRecordsError)
 	t.Run("Records", testRecords)
 }
 
@@ -66,40 +73,91 @@ func testEndpointZoneName(t *testing.T) {
 }
 
 func testGetIDforRecord(t *testing.T) {
+	zoneName := "example.com"
+	heritage := "heritage=external-dns,external-dns/owner=default,external-dns/resource=service/default/nginx"
 
-	recordName := "foo.example.com"
-	target1 := "heritage=external-dns,external-dns/owner=default,external-dns/resource=service/default/nginx"
-	target2 := "5.5.5.5"
-	recordType := "TXT"
-
-	nc1 := pb.Record{
-		Name:    "foo.example.com",
-		Type:    "TXT",
-		Content: "heritage=external-dns,external-dns/owner=default,external-dns/resource=service/default/nginx",
-		ID:      "10",
+	// Records as returned by Porkbun's DNS Retrieve: fully qualified names.
+	// The apex may come back as the zone FQDN or as "@".
+	ncRecordList := []pb.Record{
+		{
+			Name:    "foo.example.com",
+			Type:    "TXT",
+			Content: heritage,
+			ID:      "10",
+		},
+		{
+			Name:    "example.com",
+			Type:    "A",
+			Content: "5.5.5.5",
+			ID:      "11",
+		},
+		{
+			Name:    "@",
+			Type:    "AAAA",
+			Content: "2001:db8::1",
+			ID:      "12",
+		},
+		{
+			Name:    "www.example.com",
+			Type:    "A",
+			Content: "5.5.5.5",
+			ID:      "13",
+		},
 	}
-	nc2 := pb.Record{
-		Name:    "foo.foo.org",
-		Type:    "A",
-		Content: "5.5.5.5",
-		ID:      "10",
+
+	// subdomain record matches by FQDN
+	ep := endpoint.Endpoint{
+		DNSName:    "foo.example.com",
+		RecordType: endpoint.RecordTypeTXT,
+		Targets:    endpoint.Targets{heritage},
 	}
+	assert.Equal(t, "10", getIDforRecord(&ep, heritage, zoneName, &ncRecordList))
 
-	nc3 := pb.Record{
-		ID:      "",
-		Name:    "baz.org",
-		Type:    "A",
-		Content: "5.5.5.5",
+	// a quoted TXT target, as serialized by external-dns' TXT registry, still matches
+	ep = endpoint.Endpoint{
+		DNSName:    "foo.example.com",
+		RecordType: endpoint.RecordTypeTXT,
+		Targets:    endpoint.Targets{"\"" + heritage + "\""},
 	}
+	assert.Equal(t, "10", getIDforRecord(&ep, "\""+heritage+"\"", zoneName, &ncRecordList))
 
-	ncRecordList := []pb.Record{nc1, nc2, nc3}
+	// apex record matches when Porkbun returns the zone FQDN
+	ep = endpoint.Endpoint{
+		DNSName:    "example.com",
+		RecordType: endpoint.RecordTypeA,
+		Targets:    endpoint.Targets{"5.5.5.5"},
+	}
+	assert.Equal(t, "11", getIDforRecord(&ep, "5.5.5.5", zoneName, &ncRecordList))
 
-	assert.Equal(t, "10", getIDforRecord(recordName, target1, recordType, &ncRecordList))
-	assert.Equal(t, "", getIDforRecord(recordName, target2, recordType, &ncRecordList))
+	// apex record matches when Porkbun returns "@"
+	ep = endpoint.Endpoint{
+		DNSName:    "example.com",
+		RecordType: endpoint.RecordTypeAAAA,
+		Targets:    endpoint.Targets{"2001:db8::1"},
+	}
+	assert.Equal(t, "12", getIDforRecord(&ep, "2001:db8::1", zoneName, &ncRecordList))
 
+	// no match on differing content
+	ep = endpoint.Endpoint{
+		DNSName:    "foo.example.com",
+		RecordType: endpoint.RecordTypeTXT,
+		Targets:    endpoint.Targets{"other"},
+	}
+	assert.Equal(t, "", getIDforRecord(&ep, "other", zoneName, &ncRecordList))
+
+	// no match on differing name
+	ep = endpoint.Endpoint{
+		DNSName:    "bar.example.com",
+		RecordType: endpoint.RecordTypeTXT,
+		Targets:    endpoint.Targets{heritage},
+	}
+	assert.Equal(t, "", getIDforRecord(&ep, heritage, zoneName, &ncRecordList))
 }
 
 func testConvertToPorkbunRecord(t *testing.T) {
+	zoneName := "bar.org"
+	heritage := "heritage=external-dns,external-dns/owner=default,external-dns/resource=service/default/nginx"
+
 	// in zone list
 	ep1 := endpoint.Endpoint{
 		DNSName:    "foo.bar.org",
@@ -114,52 +172,119 @@ func testConvertToPorkbunRecord(t *testing.T) {
 		RecordType: endpoint.RecordTypeA,
 	}
 
-	// matches zone exactly
+	// matches zone exactly (apex)
 	ep3 := endpoint.Endpoint{
 		DNSName:    "bar.org",
 		Targets:    endpoint.Targets{"5.5.5.5"},
 		RecordType: endpoint.RecordTypeA,
 	}
 
+	// TXT with a quoted target, as serialized by external-dns' TXT registry
 	ep4 := endpoint.Endpoint{
 		DNSName:    "foo.baz.org",
-		Targets:    endpoint.Targets{"\"heritage=external-dns,external-dns/owner=default,external-dns/resource=service/default/nginx\""},
+		Targets:    endpoint.Targets{"\"" + heritage + "\""},
 		RecordType: endpoint.RecordTypeTXT,
 	}
 
 	epList := []*endpoint.Endpoint{&ep1, &ep2, &ep3, &ep4}
 
-	nc1 := pb.Record{
-		Name:    "foo",
-		Type:    "A",
-		Content: "5.5.5.5",
-		ID:      "10",
-	}
-	nc2 := pb.Record{
-		Name:    "foo.foo.org",
-		Type:    "A",
-		Content: "5.5.5.5",
-		ID:      "15",
+	// Existing records as returned by Porkbun's DNS Retrieve: fully qualified names.
+	existingRecords := []pb.Record{
+		{
+			ID:      "10",
+			Name:    "foo.bar.org",
+			Type:    "A",
+			Content: "5.5.5.5",
+		},
+		{
+			ID:      "15",
+			Name:    "foo.foo.org",
+			Type:    "A",
+			Content: "5.5.5.5",
+		},
+		{
+			ID:      "16",
+			Name:    "bar.org",
+			Type:    "A",
+			Content: "5.5.5.5",
+		},
+		{
+			ID:      "17",
+			Name:    "foo.baz.org",
+			Type:    "TXT",
+			Content: heritage,
+		},
 	}
 
-	nc3 := pb.Record{
-		ID:      "",
-		Name:    "@",
-		Type:    "A",
-		Content: "5.5.5.5",
+	// Expected records sent to Porkbun: names relative to the zone, TXT quotes
+	// stripped, and IDs resolved from the existing records.
+	expected := []pb.Record{
+		{
+			ID:      "10",
+			Name:    "foo",
+			Type:    "A",
+			Content: "5.5.5.5",
+		},
+		{
+			ID:      "15",
+			Name:    "foo.foo.org",
+			Type:    "A",
+			Content: "5.5.5.5",
+		},
+		{
+			ID:      "16",
+			Name:    "@",
+			Type:    "A",
+			Content: "5.5.5.5",
+		},
+		{
+			ID:      "17",
+			Name:    "foo.baz.org",
+			Type:    "TXT",
+			Content: heritage,
+		},
 	}
 
-	nc4 := pb.Record{
-		ID:      "",
-		Name:    "foo.baz.org",
-		Type:    "TXT",
-		Content: "heritage=external-dns,external-dns/owner=default,external-dns/resource=service/default/nginx",
+	assert.Equal(t, &expected, convertToPorkbunRecord(&existingRecords, epList, zoneName, false))
+}
+
+// testResolveRecordIDs is a regression test for update/delete record ID
+// resolution. Porkbun's DNS Retrieve returns fully qualified record names
+// while create sends zone-relative names; update/delete must resolve IDs
+// from the retrieved records. Previously the zone-relative name was matched
+// against the fully qualified name, no record ID was resolved, and parsing
+// the empty ID failed with "unable to parse record ID".
+func testResolveRecordIDs(t *testing.T) {
+	zoneName := "bar.org"
+	heritage := "heritage=external-dns,external-dns/owner=default,external-dns/resource=service/default/nginx"
+
+	// Records as returned by Porkbun's DNS Retrieve: fully qualified names.
+	// The apex may come back as the zone FQDN or as "@".
+	recs := []pb.Record{
+		{ID: "101", Name: "foo.bar.org", Type: "A", Content: "5.5.5.5"},
+		{ID: "102", Name: "bar.org", Type: "A", Content: "1.2.3.4"},
+		{ID: "103", Name: "@", Type: "A", Content: "9.9.9.9"},
+		{ID: "104", Name: "bar.org", Type: "TXT", Content: heritage},
+		{ID: "105", Name: "txt.bar.org", Type: "TXT", Content: "\"" + heritage + "\""},
 	}
 
-	ncRecordList := []pb.Record{nc1, nc2, nc3, nc4}
+	// Endpoints of records that already exist, as queued for update or delete.
+	endpoints := []*endpoint.Endpoint{
+		{DNSName: "foo.bar.org", Targets: endpoint.Targets{"5.5.5.5"}, RecordType: endpoint.RecordTypeA},
+		{DNSName: "bar.org", Targets: endpoint.Targets{"1.2.3.4"}, RecordType: endpoint.RecordTypeA},
+		{DNSName: "bar.org", Targets: endpoint.Targets{"9.9.9.9"}, RecordType: endpoint.RecordTypeA},
+		{DNSName: "bar.org", Targets: endpoint.Targets{heritage}, RecordType: endpoint.RecordTypeTXT},
+		{DNSName: "txt.bar.org", Targets: endpoint.Targets{"\"" + heritage + "\""}, RecordType: endpoint.RecordTypeTXT},
+	}
 
-	// No deletion
-	assert.Equal(t, convertToPorkbunRecord(&ncRecordList, epList, "bar.org", false), &ncRecordList)
+	records := convertToPorkbunRecord(&recs, endpoints, zoneName, true)
+	if assert.Len(t, *records, len(endpoints)) {
+		for i, rec := range *records {
+			id, err := strconv.Atoi(rec.ID)
+			assert.NoError(t, err, "record %d: ID %q is not a numeric Porkbun record ID", i, rec.ID)
+			assert.Equal(t, 101+i, id, "record %d resolved to the wrong ID", i)
+		}
+	}
 }
 
 func testNewPorkbunProvider(t *testing.T) {
@@ -241,6 +366,54 @@ func testApplyChanges(t *testing.T) {
 	err = p.ApplyChanges(context.TODO(), changes2)
 	assert.NoError(t, err)
 
+}
+
+// testApplyChangesRetrieveRecordsError verifies that ApplyChanges aborts when
+// retrieving the existing records fails (e.g. a Porkbun 503). Previously the
+// error was only logged and the apply continued with an empty record list, so
+// every record ID resolved empty and the apply failed later with
+// "unable to parse record ID" instead of reporting the retrieval failure.
+func testApplyChangesRetrieveRecordsError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/ping"):
+			_, _ = w.Write([]byte(`{"status":"SUCCESS","yourIp":"127.0.0.1"}`))
+		case strings.Contains(r.URL.Path, "/dns/retrieve/"):
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"status":"ERROR","message":"service unavailable"}`))
+		case strings.Contains(r.URL.Path, "/dns/create/"):
+			_, _ = w.Write([]byte(`{"status":"SUCCESS","id":1}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	baseURL, err := url.Parse(server.URL)
+	assert.NoError(t, err)
+
+	p := &PorkbunProvider{
+		client: &pb.Client{
+			BaseURL:    baseURL.JoinPath("api", "json", "v3"),
+			HTTPClient: server.Client(),
+		},
+		domainFilter: endpoint.NewDomainFilter([]string{"example.com"}),
+		logger:       slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})),
+	}
+
+	changes := &plan.Changes{
+		Create: []*endpoint.Endpoint{
+			{
+				DNSName:    "foo.example.com",
+				RecordType: endpoint.RecordTypeA,
+				Targets:    endpoint.Targets{"5.5.5.5"},
+			},
+		},
+	}
+
+	err = p.ApplyChanges(context.TODO(), changes)
+	assert.ErrorContains(t, err, "unable to get DNS records for domain 'example.com'")
 }
 
 func testRecords(t *testing.T) {

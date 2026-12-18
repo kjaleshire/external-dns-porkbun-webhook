@@ -71,7 +71,7 @@ func (p *PorkbunProvider) DeleteDnsRecords(ctx context.Context, zone string, rec
 	for _, record := range *records {
 		id, err := strconv.Atoi(record.ID)
 		if err != nil {
-			return "", fmt.Errorf("unable to parse record ID: %v", err)
+			return "", fmt.Errorf("unable to parse record ID for %s record '%s': %v", record.Type, record.Name, err)
 		}
 		err = p.client.DeleteRecord(ctx, zone, id)
 		if err != nil {
@@ -85,7 +85,7 @@ func (p *PorkbunProvider) UpdateDnsRecords(ctx context.Context, zone string, rec
 	for _, record := range *records {
 		id, err := strconv.Atoi(record.ID)
 		if err != nil {
-			return "", fmt.Errorf("unable to parse record ID: %v", err)
+			return "", fmt.Errorf("unable to parse record ID for %s record '%s': %v", record.Type, record.Name, err)
 		}
 		err = p.client.EditRecord(ctx, zone, id, record)
 		if err != nil {
@@ -210,7 +210,7 @@ func (p *PorkbunProvider) ApplyChanges(ctx context.Context, changes *plan.Change
 		// Gather records from API to extract the record ID which is necessary for updating/deleting the record
 		recs, err := p.client.RetrieveRecords(ctx, zoneName)
 		if err != nil {
-			p.logger.Error("unable to get DNS records for domain", "zone", zoneName, "error", err)
+			return fmt.Errorf("unable to get DNS records for domain '%v': %w", zoneName, err)
 		}
 		change := &PorkbunChange{
 			Create:    convertToPorkbunRecord(&recs, c.Create, zoneName, false),
@@ -245,6 +245,9 @@ func (p *PorkbunProvider) ApplyChanges(ctx context.Context, changes *plan.Change
 
 // convertToPorkbunRecord transforms a list of endpoints into a list of Porkbun DNS Records
 // returns a pointer to a list of DNS Records
+// The record Name sent to Porkbun is relative to the zone (as required by the
+// DNS Create/DNS Edit APIs), while record IDs are resolved against the records
+// returned by DNS Retrieve, which use fully qualified names.
 func convertToPorkbunRecord(recs *[]pb.Record, endpoints []*endpoint.Endpoint, zoneName string, DeleteRecord bool) *[]pb.Record {
 	records := make([]pb.Record, len(endpoints))
 
@@ -262,22 +265,38 @@ func convertToPorkbunRecord(recs *[]pb.Record, endpoints []*endpoint.Endpoint, z
 			Type:    ep.RecordType,
 			Name:    recordName,
 			Content: target,
-			ID:      getIDforRecord(recordName, target, ep.RecordType, recs),
+			ID:      getIDforRecord(ep, target, zoneName, recs),
 		}
 	}
 	return &records
 }
 
 // getIDforRecord compares the endpoint with existing records to get the ID from Porkbun to ensure it can be safely removed.
+// DNS Retrieve returns fully qualified record names (the apex included as the zone FQDN, or as "@"), while the record
+// names sent on create are relative to the zone, so the endpoint's FQDN is matched against the retrieved record names.
 // returns empty string if no match found
-func getIDforRecord(recordName string, target string, recordType string, recs *[]pb.Record) string {
+func getIDforRecord(ep *endpoint.Endpoint, target string, zoneName string, recs *[]pb.Record) string {
 	for _, rec := range *recs {
-		if recordType == rec.Type && target == rec.Content && rec.Name == recordName {
+		if ep.RecordType != rec.Type || !recordContentsMatch(ep.RecordType, target, rec.Content) {
+			continue
+		}
+		if rec.Name == ep.DNSName || (rec.Name == "@" && ep.DNSName == zoneName) {
 			return rec.ID
 		}
 	}
 
 	return ""
+}
+
+// recordContentsMatch compares a record target with Porkbun's record content.
+// TXT values may be quoted on either side: external-dns serializes ownership TXT
+// records with surrounding quotes, while Porkbun stores and returns plain values.
+// Surrounding quotes are therefore ignored when comparing TXT content.
+func recordContentsMatch(recordType string, target string, content string) bool {
+	if recordType == endpoint.RecordTypeTXT {
+		return strings.Trim(target, "\"") == strings.Trim(content, "\"")
+	}
+	return target == content
 }
 
 // endpointZoneName determines zoneName for endpoint by taking longest suffix zoneName match in endpoint DNSName
